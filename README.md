@@ -1,1 +1,1 @@
-# CampusOS
+# CampusOS - SDNB Vaishnav
