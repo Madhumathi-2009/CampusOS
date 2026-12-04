@@ -1,0 +1,314 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isApproved() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userDoc().status == 'approved';
+    }
+
+    function hasRole(role) {
+      return isApproved() && role in userDoc().roles;
+    }
+
+    function hasAnyRole(roleList) {
+      return isApproved() && userDoc().roles.hasAny(roleList);
+    }
+
+    function isSameDepartment(deptId) {
+      return isApproved() && userDoc().departmentId == deptId;
+    }
+
+    function isSuperAdmin() {
+      return hasRole('super_admin');
+    }
+
+    function isAdmin() {
+      return hasAnyRole(['super_admin', 'technical_admin']);
+    }
+
+    function marksApprovingRole() {
+      return get(/databases/$(database)/documents/systemSettings/academicWorkflow).data.marksApprovingRole;
+    }
+
+    // Users collection: strict protection against client-side privilege escalation
+    match /users/{uid} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid
+        || isAdmin()
+        || (hasRole('hod') && resource.data.departmentId == userDoc().departmentId)
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+        || (hasAnyRole(['faculty', 'cr']) && 'student' in resource.data.roles)
+      );
+
+      // Registration: user can only create their own pending profile with EMPTY roles
+      allow create: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.roles.size() == 0
+        && request.resource.data.status == 'pending'
+        && !('crClassId' in request.resource.data)
+        && !('mentorClassId' in request.resource.data);
+
+      // Users cannot elevate roles, status, or department/class placements directly
+      allow update: if isSignedIn()
+        && request.auth.uid == uid
+        && request.resource.data.roles == resource.data.roles
+        && request.resource.data.status == resource.data.status
+        && request.resource.data.departmentId == resource.data.departmentId
+        && request.resource.data.classId == resource.data.classId;
+
+      allow delete: if false;
+    }
+
+    match /studentProfiles/{uid} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid
+        || isAdmin()
+        || (hasRole('hod') && resource.data.departmentId == userDoc().departmentId)
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+      );
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update, delete: if isAdmin();
+    }
+
+    match /staffProfiles/{uid} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == uid
+        || isAdmin()
+        || (hasRole('hod') && resource.data.departmentId == userDoc().departmentId)
+      );
+      allow create: if isSignedIn() && request.auth.uid == uid;
+      allow update, delete: if isAdmin();
+    }
+
+    // Institutional catalog collections
+    match /departments/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /courses/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /academicYears/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /classes/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /subjects/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin();
+    }
+    match /facultyAssignments/{id} {
+      allow read: if isApproved();
+      allow write: if isAdmin();
+    }
+    match /roleAssignments/{id} {
+      allow read: if isAdmin() || isApproved();
+      allow write: if false; // Managed exclusively by Cloud Functions
+    }
+    match /examinations/{id} {
+      allow read: if isApproved();
+      allow write: if hasAnyRole(['super_admin', 'technical_admin', 'campus_admin']);
+    }
+
+    // Attendance: immutable once submitted on client; corrections go through Cloud Functions + HOD approval
+    match /attendance/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+        || (hasRole('faculty') && resource.data.markedBy == request.auth.uid)
+        || (hasRole('cr') && resource.data.classId == userDoc().crClassId)
+        || (hasRole('student') && resource.data.classId == userDoc().classId)
+      );
+      allow create, update, delete: if false; // Enforced via submitAttendance & processAttendanceCorrection Cloud Functions
+    }
+
+    match /attendanceCorrectionRequests/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('faculty') && resource.data.requestedBy == request.auth.uid)
+      );
+      allow write: if false; // Managed via Cloud Functions
+    }
+
+    // Timetables: only assigned CR via Cloud Function
+    match /timetables/{classId} {
+      allow read: if isApproved();
+      allow write: if false; // Managed via publishTimetable Cloud Function
+    }
+
+    // Assignments: strictly Faculty (never CR or Student)
+    match /assignments/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || hasRole('faculty')
+        || (hasRole('student') && resource.data.classId == userDoc().classId)
+      );
+      allow create, update: if hasRole('faculty')
+        && !hasRole('cr')
+        && request.resource.data.createdBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    match /assignmentSubmissions/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || hasRole('faculty')
+        || resource.data.studentId == request.auth.uid
+      );
+      allow create: if hasRole('student') && request.resource.data.studentId == request.auth.uid;
+      allow update: if (hasRole('student') && resource.data.studentId == request.auth.uid && resource.data.status == 'submitted')
+        || hasRole('faculty');
+      allow delete: if false;
+    }
+
+    // Quizzes: strictly Faculty create; Student attempts via Cloud Function
+    match /quizzes/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || hasRole('faculty')
+        || (hasRole('student') && resource.data.classId == userDoc().classId)
+      );
+      allow create, update: if hasRole('faculty') && request.resource.data.createdBy == request.auth.uid;
+      allow delete: if isAdmin();
+    }
+
+    match /quizAttempts/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || hasRole('faculty')
+        || resource.data.studentId == request.auth.uid
+      );
+      allow write: if false; // Scored and recorded server-side in submitQuizAttempt
+    }
+
+    // Examination Marks: Draft/Pending strictly private; Students see ONLY Published
+    match /examinationMarks/{id} {
+      allow read: if isApproved() && (
+        isSuperAdmin()
+        || (hasRole(marksApprovingRole()) && (marksApprovingRole() != 'hod' || isSameDepartment(resource.data.departmentId)))
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('faculty') && resource.data.facultyId == request.auth.uid)
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId && resource.data.status == 'published')
+        || (hasRole('student') && resource.data.classId == userDoc().classId && resource.data.status == 'published')
+      );
+      allow write: if false; // All marks workflow state transitions enforced by Cloud Functions
+    }
+
+    match /marksApprovalRequests/{id} {
+      allow read: if isApproved() && (isSuperAdmin() || hasRole(marksApprovingRole()) || hasRole('hod'));
+      allow write: if false;
+    }
+
+    // Leave Applications: Student submits; Class Mentor processes via Cloud Function
+    match /leaveApplications/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+        || resource.data.studentId == request.auth.uid
+      );
+      allow create: if hasRole('student')
+        && request.resource.data.studentId == request.auth.uid
+        && request.resource.data.classId == userDoc().classId
+        && request.resource.data.status == 'pending';
+      allow update, delete: if false;
+    }
+
+    // Latecomers: CR records via Cloud Function; Student views own; Mentor/HOD view scoped
+    match /latecomers/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+        || (hasRole('cr') && resource.data.classId == userDoc().crClassId)
+        || resource.data.studentId == request.auth.uid
+      );
+      allow write: if false;
+    }
+
+    // Complaints: Student submits; HOD manages via Cloud Function
+    match /complaints/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || (hasRole('hod') && isSameDepartment(resource.data.departmentId))
+        || (hasRole('class_mentor') && resource.data.classId == userDoc().mentorClassId)
+        || resource.data.studentId == request.auth.uid
+      );
+      allow create: if hasRole('student')
+        && request.resource.data.studentId == request.auth.uid
+        && request.resource.data.status == 'pending';
+      allow update, delete: if false;
+    }
+
+    // Notices & Events
+    match /notices/{id} {
+      allow read: if isApproved() && (
+        isAdmin()
+        || hasRole('campus_admin')
+        || resource.data.departmentId == null
+        || isSameDepartment(resource.data.departmentId)
+      );
+      allow create: if hasAnyRole(['super_admin', 'technical_admin', 'campus_admin', 'hod', 'faculty']);
+      allow update, delete: if isAdmin() || resource.data.publishedBy == request.auth.uid;
+    }
+
+    match /events/{id} {
+      allow read: if isApproved();
+      allow create: if hasAnyRole(['super_admin', 'technical_admin', 'campus_admin', 'hod']);
+      allow update, delete: if isAdmin() || hasRole('campus_admin');
+    }
+
+    // Halls & Hall Bookings
+    match /halls/{id} {
+      allow read: if isApproved();
+      allow write: if hasAnyRole(['campus_admin', 'super_admin']);
+    }
+
+    match /hallBookings/{id} {
+      allow read: if isApproved() && (
+        hasAnyRole(['campus_admin', 'super_admin', 'technical_admin'])
+        || resource.data.status == 'approved'
+        || resource.data.requestedBy == request.auth.uid
+      );
+      allow write: if false; // Conflict check & approval enforced via Cloud Function
+    }
+
+    // Notifications: strict owner access
+    match /notifications/{id} {
+      allow read: if isSignedIn() && resource.data.userId == request.auth.uid;
+      allow update: if isSignedIn()
+        && resource.data.userId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow create, delete: if false;
+    }
+
+    // Audit Logs: immutable; readable only by authorized governance roles
+    match /auditLogs/{id} {
+      allow read: if hasAnyRole(['super_admin', 'technical_admin', 'hod']);
+      allow write: if false;
+    }
+
+    // System Settings: Super Admin only write
+    match /systemSettings/{id} {
+      allow read: if isSignedIn();
+      allow write: if isSuperAdmin();
+    }
+  }
+}
